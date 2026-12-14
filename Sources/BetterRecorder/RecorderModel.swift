@@ -43,16 +43,24 @@ final class RecorderModel: NSObject, ObservableObject {
     private var stopRequested = false
     private var stopCompleted = false
     private var recordingFinished = false
+    private var streamInterruption: String?
+    private var handlingFailure = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
     private var progressTask: Task<Void, Never>?
     private var timeoutTask: Task<Void, Never>?
     private var startTimeoutTask: Task<Void, Never>?
 
-    override init() {
-        let saved = UserDefaults.standard.string(forKey: Self.folderKey)
-        outputFolder = saved.map { URL(fileURLWithPath: $0, isDirectory: true) }
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Movies/BetterRecorder", isDirectory: true)
+    // This initializer lets synthetic tests bypass the picker and device discovery.
+    init(outputFolder: URL) {
+        self.outputFolder = outputFolder
         super.init()
+    }
+
+    override convenience init() {
+        let saved = UserDefaults.standard.string(forKey: Self.folderKey)
+        let folder = saved.map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Movies/BetterRecorder", isDirectory: true)
+        self.init(outputFolder: folder)
         let picker = SCContentSharingPicker.shared
         var configuration = SCContentSharingPickerConfiguration()
         configuration.allowedPickerModes = [.singleDisplay, .singleWindow]
@@ -207,7 +215,11 @@ final class RecorderModel: NSObject, ObservableObject {
         } catch {
             guard generation == currentGeneration else { return }
             if state == .finishing && stopCompleted { return }
-            fail("Couldn’t start recording: \(error.localizedDescription)")
+            if stream != nil {
+                endCaptureAfterInterruption("Couldn’t start recording: \(error.localizedDescription)")
+            } else {
+                fail("Couldn’t start recording: \(error.localizedDescription)")
+            }
         }
     }
 
@@ -241,17 +253,37 @@ final class RecorderModel: NSObject, ObservableObject {
         do {
             try await stream.stopCapture()
             guard self.stream === stream else { return }
-            stopCompleted = true
-            finishWriter()
+            captureDidEnd()
         } catch {
             guard self.stream === stream else { return }
             if stopCompleted { return }
-            fail("Couldn’t stop recording cleanly: \(error.localizedDescription)")
+            endCaptureAfterInterruption("Couldn’t stop recording cleanly: \(error.localizedDescription)")
         }
     }
 
+    private func invalidateSource() {
+        filter = nil
+        hasSource = false
+        sourceName = "Choose a screen or window"
+    }
+
+    private func endCaptureAfterInterruption(_ message: String) {
+        invalidateSource()
+        if streamInterruption == nil { streamInterruption = message }
+        captureDidEnd()
+    }
+
+    private func captureDidEnd() {
+        state = .finishing
+        startTimeoutTask?.cancel()
+        startTimeoutTask = nil
+        stopCompleted = true
+        armTimeout()
+        finishWriter()
+    }
+
     private func finishWriter() {
-        guard !finishingWriter, let writer else { return }
+        guard !finishingWriter, !handlingFailure, let writer else { return }
         finishingWriter = true
         let expected = generation
         Task {
@@ -301,7 +333,13 @@ final class RecorderModel: NSObject, ObservableObject {
         timeoutTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 30_000_000_000)
             guard !Task.isCancelled, let self, self.generation == expected, self.state == .finishing else { return }
-            self.fail("The recording did not finish in time and could not be saved.")
+            if !self.stopCompleted {
+                self.endCaptureAfterInterruption("The capture stream did not stop in time.")
+                self.timeoutTask = nil
+                self.armTimeout()
+            } else {
+                self.fail("The recording did not finish in time.")
+            }
         }
     }
 
@@ -311,15 +349,38 @@ final class RecorderModel: NSObject, ObservableObject {
         guard size > 0 else { fail("The recording finished but the output file is empty or unavailable."); return }
         latestRecording = url
         fileSize = Int64(size)
+        if let streamInterruption {
+            errorMessage = "\(streamInterruption) The recording was saved up to the interruption."
+        }
         resetSession()
     }
 
     private func fail(_ message: String) {
-        errorMessage = message
-        let oldStream = stream
-        writer?.cancel()
-        resetSession()
-        if let oldStream { Task { try? await oldStream.stopCapture() } }
+        guard !handlingFailure else { return }
+        guard let writer else {
+            errorMessage = message
+            resetSession()
+            return
+        }
+        handlingFailure = true
+        state = .finishing
+        if let stream, !stopCompleted { Task { try? await stream.stopCapture() } }
+        Task {
+            let retainedURL = await writer.cancel()
+            guard self.writer === writer else { return }
+            var detail = streamInterruption.map { "\($0) \(message)" } ?? message
+            if let retainedURL,
+               let size = (try? FileManager.default.attributesOfItem(atPath: retainedURL.path)[.size]) as? NSNumber,
+               size.int64Value > 0 {
+                latestRecording = retainedURL
+                fileSize = size.int64Value
+                detail += " A file was kept in the output folder. It may be incomplete."
+            } else {
+                detail += " No saved file could be verified."
+            }
+            errorMessage = detail
+            resetSession()
+        }
     }
 
     private func resetSession() {
@@ -330,6 +391,8 @@ final class RecorderModel: NSObject, ObservableObject {
         stream = nil
         writer = nil
         finishingWriter = false
+        handlingFailure = false
+        streamInterruption = nil
         pendingURL = nil
         stopRequested = false
         state = .idle
@@ -406,13 +469,10 @@ extension RecorderModel: SCStreamDelegate {
             guard self.stream === stream else { return }
             let nsError = error as NSError
             if nsError.domain == SCStreamErrorDomain && nsError.code == SCStreamError.userStopped.rawValue {
-                self.state = .finishing
-                self.startTimeoutTask?.cancel(); self.startTimeoutTask = nil
-                self.stopCompleted = true
-                self.armTimeout()
-                self.finishWriter()
+                self.invalidateSource()
+                self.captureDidEnd()
             } else {
-                self.fail("Recording stopped unexpectedly: \(error.localizedDescription)")
+                self.endCaptureAfterInterruption("Recording stopped unexpectedly: \(error.localizedDescription)")
             }
         }
     }

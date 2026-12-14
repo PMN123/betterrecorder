@@ -46,6 +46,7 @@ final class CaptureWriter: NSObject, SCStreamOutput, @unchecked Sendable {
     private var finishWaiters: [CheckedContinuation<URL, Error>] = []
     private var didReportFailure = false
     private var stalledSince: Double?
+    private var retainedOutput: URL?
 
     private struct AudioChunk {
         let time: CMTime
@@ -78,7 +79,10 @@ final class CaptureWriter: NSObject, SCStreamOutput, @unchecked Sendable {
         self.captureMicrophone = captureMicrophone
         frameDuration = CMTime(value: 1, timescale: CMTimeScale(frameRate))
         writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
-        writer.shouldOptimizeForNetworkUse = true
+        // Periodically commit playable fragments to the destination itself.
+        writer.shouldOptimizeForNetworkUse = false
+        writer.movieFragmentInterval = CMTime(seconds: 5, preferredTimescale: 600)
+        writer.initialMovieFragmentInterval = CMTime(seconds: 1, preferredTimescale: 600)
         videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.h264,
             AVVideoWidthKey: width,
@@ -86,6 +90,8 @@ final class CaptureWriter: NSObject, SCStreamOutput, @unchecked Sendable {
             AVVideoCompressionPropertiesKey: [
                 AVVideoAverageBitRateKey: max(2_000_000, min(40_000_000, width * height * frameRate / 5)),
                 AVVideoExpectedSourceFrameRateKey: frameRate,
+                AVVideoAllowFrameReorderingKey: false,
+                AVVideoMaxKeyFrameIntervalDurationKey: 2,
                 AVVideoMaxKeyFrameIntervalKey: frameRate * 2,
                 AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel
             ]
@@ -152,10 +158,16 @@ final class CaptureWriter: NSObject, SCStreamOutput, @unchecked Sendable {
         }
     }
 
-    func cancel() {
-        queue.async { [self] in
-            guard terminalResult == nil else { return }
-            fail(CaptureError.cancelled, report: false)
+    func cancel() async -> URL? {
+        await withCheckedContinuation { continuation in
+            queue.async { [self] in
+                fail(CaptureError.cancelled, report: false)
+                if case .success(let completedURL) = terminalResult {
+                    continuation.resume(returning: completedURL)
+                } else {
+                    continuation.resume(returning: retainedOutput)
+                }
+            }
         }
     }
 
@@ -270,17 +282,20 @@ final class CaptureWriter: NSObject, SCStreamOutput, @unchecked Sendable {
             }
             stalledSince = nil
         }
-        guard finishing, let stopTime, let lastVideo, let lastVideoTime else { return }
-        guard videoInput.isReadyForMoreMediaData else { return }
-        // A static desktop may supply a single frame. Repeat it at the end so the
-        // MP4 video track covers the whole wall-clock recording, including its audio.
-        let finalPTS = CMTimeSubtract(stopTime, frameDuration)
-        if CMTimeCompare(finalPTS, lastVideoTime) > 0 {
-            var timing = CMSampleTimingInfo(duration: frameDuration, presentationTimeStamp: finalPTS, decodeTimeStamp: .invalid)
-            var finalSample: CMSampleBuffer?
-            let status = CMSampleBufferCreateCopyWithNewTiming(allocator: kCFAllocatorDefault, sampleBuffer: lastVideo, sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleBufferOut: &finalSample)
-            guard status == noErr, let finalSample, videoInput.append(finalSample) else { fail(writer.error ?? CaptureError.encoderStalled); return }
+        guard let lastVideo, let lastVideoTime else { return }
+        let repeatPTS = CMTimeSubtract(end, frameDuration)
+        // Static windows may supply only one frame. Repeat it periodically so
+        // fragments can close, and at stop so video covers the final audio.
+        let repeatInterval = finishing ? 0 : 1.0
+        if CMTimeSubtract(repeatPTS, lastVideoTime).seconds > repeatInterval {
+            guard videoInput.isReadyForMoreMediaData else { return }
+            var timing = CMSampleTimingInfo(duration: frameDuration, presentationTimeStamp: repeatPTS, decodeTimeStamp: .invalid)
+            var repeatedSample: CMSampleBuffer?
+            let status = CMSampleBufferCreateCopyWithNewTiming(allocator: kCFAllocatorDefault, sampleBuffer: lastVideo, sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleBufferOut: &repeatedSample)
+            guard status == noErr, let repeatedSample, videoInput.append(repeatedSample) else { fail(writer.error ?? CaptureError.encoderStalled); return }
+            self.lastVideoTime = repeatPTS
         }
+        guard finishing, let stopTime else { return }
         finalizing = true
         timer?.cancel()
         timer = nil
@@ -356,14 +371,42 @@ final class CaptureWriter: NSObject, SCStreamOutput, @unchecked Sendable {
         guard terminalResult == nil else { return }
         timer?.cancel()
         timer = nil
-        writer.cancelWriting()
+        let size = ((try? FileManager.default.attributesOfItem(atPath: url.path)[.size]) as? NSNumber)?.int64Value ?? 0
+        if size > 0 {
+            // Protect committed bytes before AVAssetWriter can remove its output.
+            // If preservation fails, leave the original alone and report the failure.
+            retainedOutput = try? Self.protectOutput(at: url)
+            if retainedOutput != nil, !finalizing, writer.status == .writing {
+                writer.cancelWriting()
+            }
+        } else {
+            if writer.status == .writing || writer.status == .unknown { writer.cancelWriting() }
+        }
         chunks.removeAll()
         converters.removeAll()
         lastVideo = nil
-        // This URL is owned exclusively by the AVAssetWriter created above.
-        try? FileManager.default.removeItem(at: url)
         complete(.failure(error))
         if report, !didReportFailure { didReportFailure = true; onFailure?(error) }
+    }
+
+    static func protectOutput(
+        at url: URL,
+        link: (URL, URL) throws -> Void = FileManager.default.linkItem(at:to:)
+    ) throws -> URL {
+        let base = url.deletingPathExtension()
+        let partial = base.appendingPathExtension("partial.mp4")
+        do {
+            // Keep the writer's original path intact on filesystems with hard links.
+            try link(url, partial)
+            return partial
+        } catch {
+            // A same-folder rename protects the inode on drives without hard links.
+            // Use a unique name so an existing partial is never replaced.
+            let fallback = base.deletingLastPathComponent()
+                .appendingPathComponent("\(base.lastPathComponent) \(UUID().uuidString).partial.mp4")
+            try FileManager.default.moveItem(at: url, to: fallback)
+            return fallback
+        }
     }
 
     private func complete(_ result: Result<URL, Error>) {

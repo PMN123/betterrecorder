@@ -312,10 +312,13 @@ struct RecorderView: View {
     private var footer: some View {
         Group {
             if let recording = model.latestRecording {
+                let partial = recording.lastPathComponent.hasSuffix(".partial.mp4")
                 HStack(spacing: 9) {
-                    Image(systemName: "checkmark.circle.fill").foregroundStyle(Palette.mint)
+                    Image(systemName: partial ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+                        .foregroundStyle(partial ? Palette.red : Palette.mint)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("Recording saved").font(.system(size: 11, weight: .medium))
+                        Text(partial ? "Partial recording kept" : "Recording saved")
+                            .font(.system(size: 11, weight: .medium))
                         Text(recording.lastPathComponent).font(.system(size: 10))
                             .foregroundStyle(Palette.muted).lineLimit(1)
                     }

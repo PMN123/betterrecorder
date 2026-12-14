@@ -16,7 +16,8 @@ import ScreenCaptureKit
         let cancelURL=directory.appendingPathComponent("cancelled.mp4")
         try? FileManager.default.removeItem(at:cancelURL)
         let cancelled=try CaptureWriter(url:cancelURL,width:320,height:240,frameRate:30,captureSystemAudio:true,captureMicrophone:true)
-        cancelled.cancel()
+        let retainedURL = await cancelled.cancel()
+        guard retainedURL == nil else { fatalError("Empty cancellation retained a file") }
         do { _ = try await cancelled.finish(); fatalError("Cancelled capture succeeded") } catch { print("Cancelled capture rejected") }
         guard !FileManager.default.fileExists(atPath:cancelURL.path) else { fatalError("Cancellation cleanup") }
         print("EDGE PASS")

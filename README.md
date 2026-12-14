@@ -16,6 +16,10 @@ Open `~/Applications/BetterRecorder.app` from Finder or Spotlight.
 
 Recordings are H.264 MP4 files saved under `~/Movies/BetterRecorder` by default. **Change…** selects a different folder, remembered between launches. Video keeps its source proportions, up to a 3840-pixel long edge. The microphone is off until enabled. When both sound sources are enabled, they are mixed into one audio track.
 
+If the selected window closes or macOS interrupts capture, BetterRecorder tries to finish the recording and clears the source selection. Choose a source again before starting another recording.
+
+BetterRecorder writes the MP4 in fragments. If the app exits abruptly, check the original output path for completed fragments. If the writer reports a failure, BetterRecorder tries to preserve a separate `*.partial.mp4` file in the output folder. A partial file may be incomplete or unplayable, especially if capture stopped before the first fragment finished.
+
 The app keeps running in the menu bar after its window closes. Quitting during a recording finishes saving before exiting. Command-Shift-R starts or stops while BetterRecorder is the active app; it is not a global shortcut.
 
 Command-Shift-M mutes or unmutes the microphone while BetterRecorder is the active app. Choose input devices before starting; switching devices requires a new recording.
@@ -77,7 +81,7 @@ Run the media regression checks without screen or microphone access:
 ./Support/tests/run.sh
 ```
 
-These encode and decode generated audio/video to verify mixed 44.1/48 kHz inputs, live microphone mute and resume, uninterrupted system audio, a single mixed audio track, static-screen duration, empty captures, and cancellation. Temporary test media is removed afterward.
+These encode and decode generated audio/video to verify mixed 44.1/48 kHz inputs, live microphone mute and resume, uninterrupted system audio, a single mixed audio track, static-screen duration, empty captures, and cancellation. The tests also simulate a lost source and verify that a static frame can produce recoverable media. A separate test process terminates itself mid-write so another process can reopen its output. The suite checks both hard links and a rename fallback for retaining partial files. Temporary test media is removed afterward.
 
 Run the meeting routing and transcript batching checks without opening or sending to a real chat:
 

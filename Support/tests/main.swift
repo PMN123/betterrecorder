@@ -93,9 +93,94 @@ func run() async throws {
     guard before>0.1, muted<0.01, after>0.1, system>0.1 else { fatalError("Mute or conversion failed") }
     print("PASS")
 }
-let semaphore = DispatchSemaphore(value: 0)
-Task.detached {
-    do { try await run() } catch { print("ERROR: \(error)"); exit(1) }
-    semaphore.signal()
+
+@MainActor
+func checkSourceLoss(in directory: URL) async throws {
+    let url = directory.appendingPathComponent("source-lost.mp4")
+    let writer = try CaptureWriter(url: url, width: 320, height: 240, frameRate: 30, captureSystemAudio: true, captureMicrophone: false)
+    let start = CMClockGetTime(CMClockGetHostTimeClock())
+    writer.testVideo(video(start))
+    writer.testAudio(audio(start, rate: 48_000, first: 0, count: 4_800, frequency: 440, amplitude: 0.2, channels: 2), mic: false)
+    try await Task.sleep(nanoseconds: 300_000_000)
+    let model = RecorderModel(outputFolder: directory)
+    await model.testSourceLoss(writer, at: url)
+    guard model.state == .idle, !model.hasSource, !model.canRecord,
+          model.latestRecording == url, model.errorMessage?.contains("recording was saved") == true else {
+        fatalError("Source loss did not save and clear the source")
+    }
+    let tracks = try await AVURLAsset(url: url).load(.tracks)
+    guard tracks.contains(where: { $0.mediaType == .video }),
+          tracks.contains(where: { $0.mediaType == .audio }) else { fatalError("Source loss omitted a track") }
+    print("SOURCE LOSS PASS")
 }
-semaphore.wait()
+
+func checkRetainedFragments(at url: URL, forceExit: Bool = false, forceLinkFailure: Bool = false) async throws {
+    let writer = try CaptureWriter(url: url, width: 320, height: 240, frameRate: 30, captureSystemAudio: true, captureMicrophone: false)
+    writer.testVideo(video(CMClockGetTime(CMClockGetHostTimeClock())))
+    // Let a static recording commit at least one fragment without finalizing.
+    try await Task.sleep(nanoseconds: 8_000_000_000)
+    let liveDuration = try await AVURLAsset(url: url).load(.duration).seconds
+    guard liveDuration > 0 else { fatalError("Recording has no playable checkpoint") }
+    if forceExit {
+        // Keep the writer alive and bypass all normal app and writer cleanup.
+        withExtendedLifetime(writer) {
+            guard kill(getpid(), SIGKILL) == 0 else { fatalError("Could not send SIGKILL") }
+            pause()
+        }
+        fatalError("Forced exit did not terminate the process")
+    }
+    let partial: URL
+    if forceLinkFailure {
+        let occupied = url.deletingPathExtension().appendingPathExtension("partial.mp4")
+        let marker = Data("Existing partial".utf8)
+        try marker.write(to: occupied)
+        partial = try CaptureWriter.protectOutput(at: url) { _, _ in
+            throw CocoaError(.fileWriteUnsupportedScheme)
+        }
+        _ = await writer.cancel()
+        guard partial != occupied, try Data(contentsOf: occupied) == marker else {
+            fatalError("Fallback replaced an existing partial")
+        }
+    } else {
+        guard let retained = await writer.cancel(), retained != url else {
+            fatalError("Writer cancellation discarded the committed media")
+        }
+        guard await writer.cancel() == retained else {
+            fatalError("A duplicate cancellation lost the retained file")
+        }
+        partial = retained
+    }
+    let asset = AVURLAsset(url: partial)
+    let duration = try await asset.load(.duration).seconds
+    let tracks = try await asset.load(.tracks)
+    guard duration >= liveDuration, tracks.count == 2 else { fatalError("Retained media is incomplete or unreadable") }
+    let check = forceLinkFailure ? "RENAME FALLBACK" : "FRAGMENTS"
+    print("\(check) PASS (retained \(duration) seconds)")
+}
+
+Task { @MainActor in
+    do {
+        let directory = URL(fileURLWithPath: ProcessInfo.processInfo.environment["BETTERRECORDER_CHECK_DIR"]!)
+        let crashURL = directory.appendingPathComponent("forced-exit.mp4")
+        switch CommandLine.arguments.dropFirst().first {
+        case "--force-exit":
+            try await checkRetainedFragments(at: crashURL, forceExit: true)
+        case "--verify-forced-exit":
+            let asset = AVURLAsset(url: crashURL)
+            let tracks = try await asset.load(.tracks)
+            let duration = try await asset.load(.duration).seconds
+            guard duration > 0, tracks.count == 2 else { fatalError("Forced exit lost the recording") }
+            print("FORCED EXIT PASS (retained \(duration) seconds)")
+        default:
+            try await run()
+            try await checkSourceLoss(in: directory)
+            try await checkRetainedFragments(at: directory.appendingPathComponent("interrupted-writer.mp4"))
+            try await checkRetainedFragments(at: directory.appendingPathComponent("unsupported-links.mp4"), forceLinkFailure: true)
+        }
+        exit(0)
+    } catch {
+        print("ERROR: \(error)")
+        exit(1)
+    }
+}
+dispatchMain()
