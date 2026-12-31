@@ -3,6 +3,14 @@ import AVFoundation
 import Combine
 import ScreenCaptureKit
 
+@MainActor
+protocol RecordingStream: AnyObject {
+    func startCapture() async throws
+    func stopCapture() async throws
+}
+
+extension SCStream: RecordingStream {}
+
 struct MicrophoneDevice: Identifiable {
     let id: String
     let name: String
@@ -34,14 +42,16 @@ final class RecorderModel: NSObject, ObservableObject {
 
     private static let folderKey = "BetterRecorder.outputFolder"
     private var filter: SCContentFilter?
-    private var stream: SCStream?
+    private var stream: (any RecordingStream)?
     private var writer: CaptureWriter?
     private var finishingWriter = false
     private var deviceObservers: [NSObjectProtocol] = []
     private var pendingURL: URL?
     private var generation = 0
-    private var stopRequested = false
-    private var stopCompleted = false
+    // The first frame can arrive before startCapture() returns. Track stream
+    // calls separately from the recording state shown to the user.
+    private enum StreamPhase { case starting, running, stopping, ended }
+    private var streamPhase = StreamPhase.ended
     private var recordingFinished = false
     private var streamInterruption: String?
     private var handlingFailure = false
@@ -126,10 +136,6 @@ final class RecorderModel: NSObject, ObservableObject {
         errorMessage = nil
         elapsed = 0
         fileSize = 0
-        stopRequested = false
-        stopCompleted = false
-        recordingFinished = false
-        finishingWriter = false
         isMicrophoneMuted = false
         if usesCountdown {
             state = .countdown
@@ -188,33 +194,14 @@ final class RecorderModel: NSObject, ObservableObject {
                                               frameRate: frameRate == 60 ? 60 : 30,
                                               captureSystemAudio: captureSystemAudio,
                                               captureMicrophone: captureMicrophone)
-            newWriter.onStarted = { [weak self, weak newWriter] in
-                Task { @MainActor in
-                    guard let self, let newWriter, self.writer === newWriter, self.state == .starting else { return }
-                    self.startTimeoutTask?.cancel(); self.startTimeoutTask = nil
-                    self.state = .recording
-                    self.startProgressUpdates(for: newWriter)
-                }
-            }
-            newWriter.onFailure = { [weak self, weak newWriter] error in
-                Task { @MainActor in
-                    guard let self, let newWriter, self.writer === newWriter else { return }
-                    self.fail("Recording failed: \(error.localizedDescription)")
-                }
-            }
             let newStream = SCStream(filter: filter, configuration: config, delegate: self)
             try newStream.addStreamOutput(newWriter, type: .screen, sampleHandlerQueue: newWriter.queue)
             if captureSystemAudio { try newStream.addStreamOutput(newWriter, type: .audio, sampleHandlerQueue: newWriter.queue) }
             if captureMicrophone { try newStream.addStreamOutput(newWriter, type: .microphone, sampleHandlerQueue: newWriter.queue) }
-            pendingURL = url
-            stream = newStream
-            writer = newWriter
-            try await newStream.startCapture()
-            guard generation == currentGeneration, stream === newStream else { return }
-            if stopRequested { await finishCapture(newStream) }
+            try await startStream(newStream, writer: newWriter, at: url)
         } catch {
             guard generation == currentGeneration else { return }
-            if state == .finishing && stopCompleted { return }
+            if state == .finishing && streamPhase == .ended { return }
             if stream != nil {
                 endCaptureAfterInterruption("Couldn’t start recording: \(error.localizedDescription)")
             } else {
@@ -223,24 +210,56 @@ final class RecorderModel: NSObject, ObservableObject {
         }
     }
 
+    func startStream(_ newStream: any RecordingStream, writer newWriter: CaptureWriter, at url: URL) async throws {
+        let currentGeneration = generation
+        streamPhase = .starting
+        recordingFinished = false
+        finishingWriter = false
+        state = .starting
+        hasSource = true
+        pendingURL = url
+        stream = newStream
+        writer = newWriter
+        newWriter.onStarted = { [weak self, weak newWriter] in
+            Task { @MainActor in
+                guard let self, let newWriter, self.writer === newWriter, self.state == .starting else { return }
+                self.startTimeoutTask?.cancel(); self.startTimeoutTask = nil
+                self.state = .recording
+                self.startProgressUpdates(for: newWriter)
+            }
+        }
+        newWriter.onFailure = { [weak self, weak newWriter] error in
+            Task { @MainActor in
+                guard let self, let newWriter, self.writer === newWriter else { return }
+                self.fail("Recording failed: \(error.localizedDescription)")
+            }
+        }
+        try await newStream.startCapture()
+        guard generation == currentGeneration, stream === newStream, streamPhase == .starting else {
+            // A timeout or writer failure retired this session during startup.
+            // The stream that just started still needs its own stop.
+            try? await newStream.stopCapture()
+            return
+        }
+        streamPhase = .running
+        if state == .finishing { requestStreamStop() }
+    }
+
     func stopRecording() async {
         switch state {
         case .countdown:
             generation += 1
             countdownRemaining = 0
             state = .idle
-        case .starting:
-            if stream == nil {
-                resetSession()
-            } else {
-                stopRequested = true
-                state = .finishing
-                await waitForCompletion()
+        case .starting, .recording:
+            guard stream != nil else {
+                // The microphone permission prompt can still be open.
+                if state == .starting { resetSession() }
+                else { fail("The recording stream is unavailable.") }
+                return
             }
-        case .recording:
-            guard let stream else { fail("The recording stream is unavailable."); return }
             state = .finishing
-            Task { await finishCapture(stream) }
+            requestStreamStop()
             await waitForCompletion()
         case .finishing:
             await waitForCompletion()
@@ -248,16 +267,18 @@ final class RecorderModel: NSObject, ObservableObject {
         }
     }
 
-    private func finishCapture(_ stream: SCStream) async {
-        armTimeout()
-        do {
-            try await stream.stopCapture()
-            guard self.stream === stream else { return }
-            captureDidEnd()
-        } catch {
-            guard self.stream === stream else { return }
-            if stopCompleted { return }
-            endCaptureAfterInterruption("Couldn’t stop recording cleanly: \(error.localizedDescription)")
+    private func requestStreamStop() {
+        guard let stream, streamPhase == .running else { return }
+        streamPhase = .stopping
+        Task {
+            do {
+                try await stream.stopCapture()
+                guard self.stream === stream, streamPhase == .stopping, !handlingFailure else { return }
+                captureDidEnd()
+            } catch {
+                guard self.stream === stream, streamPhase == .stopping, !handlingFailure else { return }
+                endCaptureAfterInterruption("Couldn’t stop recording cleanly: \(error.localizedDescription)")
+            }
         }
     }
 
@@ -267,7 +288,8 @@ final class RecorderModel: NSObject, ObservableObject {
         sourceName = "Choose a screen or window"
     }
 
-    private func endCaptureAfterInterruption(_ message: String) {
+    func endCaptureAfterInterruption(_ message: String) {
+        guard stream != nil, streamPhase != .ended else { return }
         invalidateSource()
         if streamInterruption == nil { streamInterruption = message }
         captureDidEnd()
@@ -277,7 +299,7 @@ final class RecorderModel: NSObject, ObservableObject {
         state = .finishing
         startTimeoutTask?.cancel()
         startTimeoutTask = nil
-        stopCompleted = true
+        streamPhase = .ended
         armTimeout()
         finishWriter()
     }
@@ -333,7 +355,7 @@ final class RecorderModel: NSObject, ObservableObject {
         timeoutTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 30_000_000_000)
             guard !Task.isCancelled, let self, self.generation == expected, self.state == .finishing else { return }
-            if !self.stopCompleted {
+            if self.streamPhase != .ended {
                 self.endCaptureAfterInterruption("The capture stream did not stop in time.")
                 self.timeoutTask = nil
                 self.armTimeout()
@@ -344,7 +366,7 @@ final class RecorderModel: NSObject, ObservableObject {
     }
 
     private func completeIfReady() {
-        guard state == .finishing, stopCompleted, recordingFinished, let url = pendingURL else { return }
+        guard state == .finishing, streamPhase == .ended, recordingFinished, let url = pendingURL else { return }
         let size = ((try? FileManager.default.attributesOfItem(atPath: url.path)[.size]) as? NSNumber)?.int64Value ?? 0
         guard size > 0 else { fail("The recording finished but the output file is empty or unavailable."); return }
         latestRecording = url
@@ -364,7 +386,7 @@ final class RecorderModel: NSObject, ObservableObject {
         }
         handlingFailure = true
         state = .finishing
-        if let stream, !stopCompleted { Task { try? await stream.stopCapture() } }
+        requestStreamStop()
         Task {
             let retainedURL = await writer.cancel()
             guard self.writer === writer else { return }
@@ -394,7 +416,7 @@ final class RecorderModel: NSObject, ObservableObject {
         handlingFailure = false
         streamInterruption = nil
         pendingURL = nil
-        stopRequested = false
+        streamPhase = .ended
         state = .idle
         let continuations = waiters
         waiters.removeAll()

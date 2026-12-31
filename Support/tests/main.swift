@@ -2,6 +2,16 @@ import AVFoundation
 import CoreMedia
 import ScreenCaptureKit
 
+extension CaptureWriter {
+    func testVideo(_ sample: CMSampleBuffer) {
+        queue.sync { receive(sample, type: .screen) }
+    }
+
+    func testAudio(_ sample: CMSampleBuffer, mic: Bool) {
+        queue.sync { receive(sample, type: mic ? .microphone : .audio) }
+    }
+}
+
 func video(_ pts: CMTime) -> CMSampleBuffer {
     var optionalPixel: CVPixelBuffer?
     CVPixelBufferCreate(nil, 320, 240, kCVPixelFormatType_32BGRA, [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &optionalPixel)
@@ -98,20 +108,50 @@ func run() async throws {
 func checkSourceLoss(in directory: URL) async throws {
     let url = directory.appendingPathComponent("source-lost.mp4")
     let writer = try CaptureWriter(url: url, width: 320, height: 240, frameRate: 30, captureSystemAudio: true, captureMicrophone: false)
+    let model = RecorderModel(outputFolder: directory)
+    try await model.startStream(SyntheticStream(), writer: writer, at: url)
     let start = CMClockGetTime(CMClockGetHostTimeClock())
     writer.testVideo(video(start))
     writer.testAudio(audio(start, rate: 48_000, first: 0, count: 4_800, frequency: 440, amplitude: 0.2, channels: 2), mic: false)
     try await Task.sleep(nanoseconds: 300_000_000)
-    let model = RecorderModel(outputFolder: directory)
-    await model.testSourceLoss(writer, at: url)
+    model.endCaptureAfterInterruption("The selected window closed.")
+    model.endCaptureAfterInterruption("Duplicate terminal event.")
+    await model.stopRecording()
     guard model.state == .idle, !model.hasSource, !model.canRecord,
           model.latestRecording == url, model.errorMessage?.contains("recording was saved") == true else {
         fatalError("Source loss did not save and clear the source")
     }
-    let tracks = try await AVURLAsset(url: url).load(.tracks)
-    guard tracks.contains(where: { $0.mediaType == .video }),
-          tracks.contains(where: { $0.mediaType == .audio }) else { fatalError("Source loss omitted a track") }
+    _ = try await checkReadableTracks(at: url)
     print("SOURCE LOSS PASS")
+}
+
+// A truncated MP4 can still advertise a duration and tracks in its metadata.
+// Require actual encoded samples from the file we actually kept.
+func checkReadableTracks(at url: URL) async throws -> Double {
+    let asset = AVURLAsset(url: url)
+    let duration = try await asset.load(.duration).seconds
+    let tracks = try await asset.load(.tracks)
+    guard duration.isFinite, duration > 0, tracks.count == 2,
+          let video = tracks.first(where: { $0.mediaType == .video }),
+          let audio = tracks.first(where: { $0.mediaType == .audio }) else {
+        fatalError("Missing media in \(url.lastPathComponent)")
+    }
+
+    for track in [video, audio] {
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
+        reader.add(output)
+        defer { reader.cancelReading() }
+        guard reader.startReading() else { fatalError("Could not open \(url.lastPathComponent)") }
+        var bytes = 0
+        while let sample = output.copyNextSampleBuffer() {
+            bytes += CMSampleBufferGetTotalSampleSize(sample)
+        }
+        guard reader.status == .completed, bytes > 0 else {
+            fatalError("Unreadable \(track.mediaType.rawValue) track in \(url.lastPathComponent)")
+        }
+    }
+    return duration
 }
 
 func checkRetainedFragments(at url: URL, forceExit: Bool = false, forceLinkFailure: Bool = false) async throws {
@@ -122,6 +162,7 @@ func checkRetainedFragments(at url: URL, forceExit: Bool = false, forceLinkFailu
     let liveDuration = try await AVURLAsset(url: url).load(.duration).seconds
     guard liveDuration > 0 else { fatalError("Recording has no playable checkpoint") }
     if forceExit {
+        try JSONEncoder().encode(liveDuration).write(to: url.appendingPathExtension("duration.json"), options: .atomic)
         // Keep the writer alive and bypass all normal app and writer cleanup.
         withExtendedLifetime(writer) {
             guard kill(getpid(), SIGKILL) == 0 else { fatalError("Could not send SIGKILL") }
@@ -150,12 +191,15 @@ func checkRetainedFragments(at url: URL, forceExit: Bool = false, forceLinkFailu
         }
         partial = retained
     }
-    let asset = AVURLAsset(url: partial)
-    let duration = try await asset.load(.duration).seconds
-    let tracks = try await asset.load(.tracks)
-    guard duration >= liveDuration, tracks.count == 2 else { fatalError("Retained media is incomplete or unreadable") }
+    let duration = try await checkReadableTracks(at: partial)
+    guard duration >= liveDuration else { fatalError("Committed fragment was lost") }
     let check = forceLinkFailure ? "RENAME FALLBACK" : "FRAGMENTS"
     print("\(check) PASS (retained \(duration) seconds)")
+}
+
+// A stalled media reader should fail the test instead of leaving it waiting forever.
+DispatchQueue.global().asyncAfter(deadline: .now() + 60) {
+    fatalError("Timed out checking generated media")
 }
 
 Task { @MainActor in
@@ -163,15 +207,18 @@ Task { @MainActor in
         let directory = URL(fileURLWithPath: ProcessInfo.processInfo.environment["BETTERRECORDER_CHECK_DIR"]!)
         let crashURL = directory.appendingPathComponent("forced-exit.mp4")
         switch CommandLine.arguments.dropFirst().first {
+        case "--check-startup":
+            try await checkStreamStartup(in: directory)
         case "--force-exit":
             try await checkRetainedFragments(at: crashURL, forceExit: true)
         case "--verify-forced-exit":
-            let asset = AVURLAsset(url: crashURL)
-            let tracks = try await asset.load(.tracks)
-            let duration = try await asset.load(.duration).seconds
-            guard duration > 0, tracks.count == 2 else { fatalError("Forced exit lost the recording") }
+            let data = try Data(contentsOf: crashURL.appendingPathExtension("duration.json"))
+            let checkpoint = try JSONDecoder().decode(Double.self, from: data)
+            let duration = try await checkReadableTracks(at: crashURL)
+            guard duration >= checkpoint else { fatalError("Forced exit lost a committed fragment") }
             print("FORCED EXIT PASS (retained \(duration) seconds)")
         default:
+            try await checkStreamStartup(in: directory)
             try await run()
             try await checkSourceLoss(in: directory)
             try await checkRetainedFragments(at: directory.appendingPathComponent("interrupted-writer.mp4"))

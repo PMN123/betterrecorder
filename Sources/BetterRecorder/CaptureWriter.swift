@@ -129,6 +129,10 @@ final class CaptureWriter: NSObject, SCStreamOutput, @unchecked Sendable {
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of outputType: SCStreamOutputType) {
+        receive(sampleBuffer, type: outputType)
+    }
+
+    func receive(_ sampleBuffer: CMSampleBuffer, type outputType: SCStreamOutputType) {
         dispatchPrecondition(condition: .onQueue(queue))
         guard terminalResult == nil, !finishing, CMSampleBufferIsValid(sampleBuffer), CMSampleBufferDataIsReady(sampleBuffer) else { return }
         switch outputType {
